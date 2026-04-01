@@ -1,0 +1,329 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+
+// ========== НАСТРОЙКИ ==========
+const char* ssid = "ESP32_Optocoupler";
+const char* password = "12345678";
+
+// Пины для оптопар (используем быстрые пины)
+#define OPTO_1_PIN 14   // GPIO14
+#define OPTO_2_PIN 15   // GPIO15  
+#define OPTO_3_PIN 16   // GPIO16
+#define OPTO_4_PIN 17   // GPIO17
+
+// Настройки скорости
+#define DEBOUNCE_TIME 5     // Аппаратный антидребезг, мс (меньше = быстрее)
+#define UPDATE_INTERVAL 100 // Обновление веб-страницы, мс
+#define SERIAL_UPDATE 1000  // Вывод в Serial, мс
+
+WebServer server(80);
+
+// ========== СТРУКТУРА С ОПТИМИЗАЦИЕЙ ==========
+struct Optocoupler {
+  uint8_t pin;            // Используем uint8_t для экономии памяти
+  volatile bool state;    // volatile для прерываний
+  volatile bool prevState;
+  volatile unsigned long riseTime;  // Время фронта (быстрый счет)
+  volatile unsigned long fallTime;  // Время спада
+  volatile unsigned long pulseCount; // Счетчик импульсов
+  volatile unsigned long lastChange; // Последнее изменение
+  String name;
+};
+
+// Размещаем в RAM для скорости
+Optocoupler optos[4] = {
+  {14, false, false, 0, 0, 0, 0, "Оптопара 1"},
+  {15, false, false, 0, 0, 0, 0, "Оптопара 2"},
+  {16, false, false, 0, 0, 0, 0, "Оптопара 3"},
+  {17, false, false, 0, 0, 0, 0, "Оптопара 4"}
+};
+
+// Системные переменные
+volatile unsigned long systemUptime = 0;
+volatile unsigned long totalPulses = 0;
+volatile unsigned long lastInterruptTime[4] = {0, 0, 0, 0};
+
+// Объявление функции processInterrupt ПЕРЕД использованием
+void IRAM_ATTR processInterrupt(int index);
+
+// ========== ПРЕРЫВАНИЯ ==========
+void IRAM_ATTR handleInterrupt0() { processInterrupt(0); }
+void IRAM_ATTR handleInterrupt1() { processInterrupt(1); }
+void IRAM_ATTR handleInterrupt2() { processInterrupt(2); }
+void IRAM_ATTR handleInterrupt3() { processInterrupt(3); }
+
+void IRAM_ATTR processInterrupt(int index) {
+  unsigned long currentTime = micros();
+  
+  // Аппаратный антидребезг
+  if (currentTime - lastInterruptTime[index] < DEBOUNCE_TIME * 1000) {
+    return;
+  }
+  lastInterruptTime[index] = currentTime;
+  
+  bool currentState = digitalRead(optos[index].pin) == LOW; // LOW = активна
+  
+  if (currentState != optos[index].state) {
+    optos[index].state = currentState;
+    optos[index].lastChange = millis();
+    
+    if (currentState) { // Фронт (включение)
+      optos[index].riseTime = currentTime;
+      optos[index].pulseCount++;
+      totalPulses++;
+    } else { // Спад (выключение)
+      optos[index].fallTime = currentTime;
+    }
+  }
+}
+
+// ========== БЫСТРЫЕ ФУНКЦИИ ==========
+String getUptime() {
+  unsigned long seconds = systemUptime;
+  unsigned long minutes = seconds / 60;
+  unsigned long hours = minutes / 60;
+  
+  seconds %= 60;
+  minutes %= 60;
+  hours %= 24;
+  
+  char buffer[20];
+  snprintf(buffer, sizeof(buffer), "%02lu:%02lu:%02lu", hours, minutes, seconds);
+  return String(buffer);
+}
+
+float getFrequency(int index) {
+  if (optos[index].riseTime == 0 || optos[index].fallTime <= optos[index].riseTime) {
+    return 0.0;
+  }
+  unsigned long pulseWidth = optos[index].fallTime - optos[index].riseTime;
+  if (pulseWidth == 0) return 0.0;
+  return 1000000.0 / pulseWidth; // Гц
+}
+
+// Функция min для разных типов
+template<typename T>
+T min(T a, T b) {
+  return (a < b) ? a : b;
+}
+
+// ========== ОПТИМИЗИРОВАННАЯ ВЕБ-СТРАНИЦА ==========
+const char HEADER[] = R"rawliteral(
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Быстрый монитор оптопар</title>
+    <script>
+        let lastUpdate = Date.now();
+        let updateInterval = 50; // 50 мс = 20 FPS
+        
+        function updatePage() {
+            fetch('/data')
+                .then(response => response.json())
+                .then(data => {
+                    // Быстрое обновление только данных
+                    for(let i = 0; i < 4; i++) {
+                        const opto = data.optos[i];
+                        const card = document.getElementById(`card${i}`);
+                        const count = document.getElementById(`count${i}`);
+                        const freq = document.getElementById(`freq${i}`);
+                        const status = document.getElementById(`status${i}`);
+                        
+                        if(card) {
+                            card.className = 'card ' + (opto.state ? 'on' : 'off');
+                            count.textContent = opto.pulseCount;
+                            freq.textContent = opto.frequency.toFixed(1) + ' Гц';
+                            status.textContent = opto.state ? 'АКТИВНА' : 'ВЫКЛ';
+                        }
+                    }
+                    
+                    document.getElementById('uptime').textContent = data.uptime;
+                    document.getElementById('totalPulses').textContent = data.totalPulses;
+                    document.getElementById('updateTime').textContent = data.updateTime + ' мс';
+                    
+                    // Динамическая регулировка скорости обновления
+                    if(data.busyRate > 80) updateInterval = 200;
+                    else if(data.busyRate > 50) updateInterval = 100;
+                    else updateInterval = 50;
+                })
+                .catch(error => console.error('Error:', error));
+                
+            setTimeout(updatePage, updateInterval);
+        }
+        
+        document.addEventListener('DOMContentLoaded', function() {
+            updatePage();
+        });
+    </script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { background: #0a1929; color: white; font-family: monospace; }
+        .container { max-width: 1200px; margin: 0 auto; padding: 20px; }
+        .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 15px; }
+        .card { padding: 20px; border-radius: 10px; transition: all 0.1s; }
+        .card.on { background: linear-gradient(135deg, #00c853, #64dd17); }
+        .card.off { background: linear-gradient(135deg, #d50000, #ff5252); }
+        .status { font-size: 24px; font-weight: bold; margin: 10px 0; }
+        .data { font-size: 14px; opacity: 0.8; }
+        .stats { margin-top: 30px; padding: 20px; background: rgba(255,255,255,0.1); border-radius: 10px; }
+        .warning { color: #ff9800; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>⚡ БЫСТРЫЙ МОНИТОР ОПТОПАР ESP32-S3</h1>
+        <p class="warning">Оптимизирован для высокоскоростных импульсов</p>
+        
+        <div class="grid" id="optoGrid">
+)rawliteral";
+
+const char CARD_TEMPLATE[] = R"rawliteral(
+            <div class="card" id="card%d">
+                <h3>%s</h3>
+                <div class="status" id="status%d">ВЫКЛ</div>
+                <div class="data">GPIO: %d</div>
+                <div class="data">Импульсов: <span id="count%d">0</span></div>
+                <div class="data">Частота: <span id="freq%d">0.0 Гц</span></div>
+            </div>
+)rawliteral";
+
+const char FOOTER[] = R"rawliteral(
+        </div>
+        
+        <div class="stats">
+            <h3>📊 СИСТЕМНЫЕ ПОКАЗАТЕЛИ</h3>
+            <p>Время работы: <span id="uptime">00:00:00</span></p>
+            <p>Всего импульсов: <span id="totalPulses">0</span></p>
+            <p>Обновление: каждые <span id="updateTime">50</span> мс</p>
+            <p class="warning">Максимальная скорость: до 1000 импульсов/сек на канал</p>
+        </div>
+    </div>
+</body>
+</html>
+)rawliteral";
+
+// ========== ОПТИМИЗИРОВАННЫЕ HANDLERS ==========
+void handleRoot() {
+  String html = HEADER;
+  
+  char buffer[500];
+  for (int i = 0; i < 4; i++) {
+    snprintf(buffer, sizeof(buffer), CARD_TEMPLATE, 
+             i, optos[i].name.c_str(), i, optos[i].pin, i, i);
+    html += buffer;
+  }
+  
+  html += FOOTER;
+  server.send(200, "text/html", html);
+}
+
+void handleData() {
+  unsigned long startTime = micros();
+  
+  String json = "{";
+  json += "\"uptime\":\"" + getUptime() + "\",";
+  json += "\"totalPulses\":" + String(totalPulses) + ",";
+  json += "\"updateTime\":" + String((micros() - startTime) / 1000) + ",";
+  
+  // Используем нашу функцию min
+  unsigned long rate = totalPulses / 10;
+  unsigned long busyRate = (rate < 100) ? rate : 100;
+  json += "\"busyRate\":" + String(busyRate) + ",";
+  
+  json += "\"optos\":[";
+  
+  for (int i = 0; i < 4; i++) {
+    if (i > 0) json += ",";
+    json += "{";
+    json += "\"name\":\"" + optos[i].name + "\",";
+    json += "\"pin\":" + String(optos[i].pin) + ",";
+    json += "\"state\":" + String(optos[i].state ? "true" : "false") + ",";
+    json += "\"pulseCount\":" + String(optos[i].pulseCount) + ",";
+    json += "\"frequency\":" + String(getFrequency(i), 1) + ",";
+    json += "\"lastChange\":" + String(millis() - optos[i].lastChange);
+    json += "}";
+  }
+  
+  json += "]}";
+  
+  server.send(200, "application/json", json);
+}
+
+// ========== SETUP С ПРЕРЫВАНИЯМИ ==========
+void setup() {
+  // Минимальная задержка для стабилизации
+  delay(10);
+  
+  Serial.begin(115200);
+  delay(10);
+  
+  Serial.println("\n\n⚡ ESP32-S3 FAST OPTOCOUPLER MONITOR");
+  Serial.println("=====================================");
+  Serial.println("Initializing...");
+  
+  // НАСТРОЙКА ПРЕРЫВАНИЙ - САМОЕ ВАЖНОЕ!
+  for (int i = 0; i < 4; i++) {
+    pinMode(optos[i].pin, INPUT_PULLUP);
+    
+    // Назначаем прерывания для КАЖДОГО пина
+    switch(i) {
+      case 0: attachInterrupt(digitalPinToInterrupt(optos[i].pin), handleInterrupt0, CHANGE); break;
+      case 1: attachInterrupt(digitalPinToInterrupt(optos[i].pin), handleInterrupt1, CHANGE); break;
+      case 2: attachInterrupt(digitalPinToInterrupt(optos[i].pin), handleInterrupt2, CHANGE); break;
+      case 3: attachInterrupt(digitalPinToInterrupt(optos[i].pin), handleInterrupt3, CHANGE); break;
+    }
+    
+    Serial.printf("Pin %d: IRQ enabled (CHANGE)\n", optos[i].pin);
+  }
+  
+  // Быстрый Wi-Fi
+  Serial.println("Starting WiFi...");
+  WiFi.softAP(ssid, password, 1, 0, 4); // Канал 1, скрытый, 4 клиента max
+  WiFi.setSleep(false); // Отключаем сон Wi-Fi для скорости
+  
+  IPAddress ip(10, 0, 0, 1);
+  IPAddress gw(10, 0, 0, 1);
+  IPAddress sn(255, 255, 255, 0);
+  WiFi.softAPConfig(ip, gw, sn);
+  
+  Serial.print("AP IP: ");
+  Serial.println(WiFi.softAPIP());
+  
+  // Быстрый веб-сервер
+  server.on("/", handleRoot);
+  server.on("/data", handleData);
+  server.begin();
+  
+  Serial.println("HTTP server started");
+  Serial.println("Ready for HIGH SPEED monitoring!");
+  Serial.println("=====================================\n");
+}
+
+// ========== LOOP С МИНИМАЛЬНОЙ НАГРУЗКОЙ ==========
+void loop() {
+  static unsigned long lastWebUpdate = 0;
+  static unsigned long lastSerialUpdate = 0;
+  
+  unsigned long now = millis();
+  
+  // Веб-сервер (минимум нагрузки)
+  server.handleClient();
+  
+  // Обновление времени системы
+  systemUptime = now / 1000;
+  
+  // Редкий вывод в Serial (чтобы не тормозить)
+  if (now - lastSerialUpdate > SERIAL_UPDATE) {
+    Serial.printf("[%lu] Pulses: %lu | Status: %d%d%d%d\n",
+                  systemUptime, totalPulses,
+                  optos[0].state, optos[1].state, 
+                  optos[2].state, optos[3].state);
+    lastSerialUpdate = now;
+  }
+  
+  // Минимальная задержка
+  delay(1);
+}

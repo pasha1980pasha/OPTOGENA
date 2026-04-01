@@ -1,0 +1,441 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+
+// ================= КОНФИГУРАЦИЯ =================
+const char* ap_ssid = "ESP32-Opto-Monitor";
+const char* ap_password = "12345678";
+
+// Настройки оптопар
+struct OptoChannel {
+  uint8_t gpio;
+  volatile uint32_t pulseCount;
+  uint32_t lastPulseTime;
+  uint32_t pulseWidth;
+  bool isOpen;
+  bool enabled;
+  float dutyCycle;
+};
+
+OptoChannel channels[4] = {
+  {14, 0, 0, 0, false, true, 0.0},
+  {15, 0, 0, 0, true, true, 0.0},
+  {16, 0, 0, 0, true, true, 0.0},
+  {17, 0, 0, 0, true, true, 0.0}
+};
+
+Preferences preferences;
+WebServer server(80);
+unsigned long startTime = 0;
+
+// ================= ПРЕРЫВАНИЯ =================
+void IRAM_ATTR handlePulse0() { 
+  if (channels[0].enabled) {
+    unsigned long now = micros();
+    if (channels[0].lastPulseTime > 0) {
+      channels[0].pulseWidth = now - channels[0].lastPulseTime;
+    }
+    channels[0].lastPulseTime = now;
+    channels[0].pulseCount++;
+    channels[0].isOpen = true;
+  }
+}
+
+void IRAM_ATTR handlePulse1() { 
+  if (channels[1].enabled) {
+    unsigned long now = micros();
+    if (channels[1].lastPulseTime > 0) {
+      channels[1].pulseWidth = now - channels[1].lastPulseTime;
+    }
+    channels[1].lastPulseTime = now;
+    channels[1].pulseCount++;
+    channels[1].isOpen = true;
+  }
+}
+
+void IRAM_ATTR handlePulse2() { 
+  if (channels[2].enabled) {
+    unsigned long now = micros();
+    if (channels[2].lastPulseTime > 0) {
+      channels[2].pulseWidth = now - channels[2].lastPulseTime;
+    }
+    channels[2].lastPulseTime = now;
+    channels[2].pulseCount++;
+    channels[2].isOpen = true;
+  }
+}
+
+void IRAM_ATTR handlePulse3() { 
+  if (channels[3].enabled) {
+    unsigned long now = micros();
+    if (channels[3].lastPulseTime > 0) {
+      channels[3].pulseWidth = now - channels[3].lastPulseTime;
+    }
+    channels[3].lastPulseTime = now;
+    channels[3].pulseCount++;
+    channels[3].isOpen = true;
+  }
+}
+
+// ================= УПРАВЛЕНИЕ ПИНАМИ =================
+void setupPins() {
+  // ОТКЛЮЧАЕМ все прерывания сначала
+  for (int i = 0; i < 4; i++) {
+    pinMode(channels[i].gpio, INPUT_PULLDOWN);
+    detachInterrupt(digitalPinToInterrupt(channels[i].gpio));
+  }
+  
+  // Настраиваем прерывания только для включенных каналов
+  if (channels[0].enabled) attachInterrupt(digitalPinToInterrupt(channels[0].gpio), handlePulse0, RISING);
+  if (channels[1].enabled) attachInterrupt(digitalPinToInterrupt(channels[1].gpio), handlePulse1, RISING);
+  if (channels[2].enabled) attachInterrupt(digitalPinToInterrupt(channels[2].gpio), handlePulse2, RISING);
+  if (channels[3].enabled) attachInterrupt(digitalPinToInterrupt(channels[3].gpio), handlePulse3, RISING);
+}
+
+void setChannelEnabled(int channelIndex, bool enabled) {
+  if (channelIndex < 0 || channelIndex > 3) return;
+  
+  channels[channelIndex].enabled = enabled;
+  
+  // Сохраняем в память
+  preferences.begin("opto-monitor", false);
+  preferences.putBool(("ch" + String(channelIndex)).c_str(), enabled);
+  preferences.end();
+  
+  Serial.printf("Канал %d %s\n", channelIndex + 1, enabled ? "включен" : "выключен");
+  
+  // Перенастраиваем прерывания
+  setupPins();
+}
+
+void loadSettings() {
+  preferences.begin("opto-monitor", false);
+  for (int i = 0; i < 4; i++) {
+    channels[i].enabled = preferences.getBool(("ch" + String(i)).c_str(), true);
+  }
+  preferences.end();
+}
+
+// ================= УПРОЩЕННЫЙ HTML (без JS ошибок) =================
+const char index_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Монитор оптопар ESP32</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; font-family: Arial, sans-serif; }
+        body { background: #1a1a2e; color: #e0e0e0; padding: 20px; }
+        .container { max-width: 1200px; margin: 0 auto; }
+        header { text-align: center; margin-bottom: 30px; padding-bottom: 20px; border-bottom: 2px solid #0ea5e9; }
+        h1 { color: #0ea5e9; margin-bottom: 10px; }
+        .channels { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px; margin-bottom: 30px; }
+        .channel { background: #162447; border-radius: 10px; padding: 20px; box-shadow: 0 5px 15px rgba(0,0,0,0.3); }
+        .channel-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px; }
+        .channel-title { font-size: 1.3rem; color: #38bdf8; }
+        .toggle-switch { position: relative; width: 60px; height: 30px; }
+        .toggle-switch input { opacity: 0; width: 0; height: 0; }
+        .toggle-slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background-color: #374151; border-radius: 34px; transition: .4s; }
+        .toggle-slider:before { position: absolute; content: ""; height: 22px; width: 22px; left: 4px; bottom: 4px; background-color: #d1d5db; border-radius: 50%; transition: .4s; }
+        input:checked + .toggle-slider { background-color: #10b981; }
+        input:checked + .toggle-slider:before { transform: translateX(30px); }
+        .status { padding: 5px 10px; border-radius: 15px; font-size: 0.9rem; margin-bottom: 10px; display: inline-block; }
+        .status-open { background: #064e3b; color: #34d399; }
+        .status-closed { background: #7f1d1d; color: #f87171; }
+        .status-disabled { background: #4b5563; color: #9ca3af; }
+        .stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-top: 15px; }
+        .stat { background: #1e293b; padding: 10px; border-radius: 5px; text-align: center; }
+        .stat-label { font-size: 0.8rem; color: #94a3b8; }
+        .stat-value { font-size: 1.1rem; font-weight: bold; color: #e2e8f0; }
+        .system { background: #1e293b; border-radius: 10px; padding: 20px; margin-top: 20px; }
+        .controls { display: flex; gap: 10px; margin-top: 20px; justify-content: center; }
+        .btn { padding: 10px 20px; border: none; border-radius: 5px; cursor: pointer; font-weight: bold; }
+        .btn-on { background: #10b981; color: white; }
+        .btn-off { background: #ef4444; color: white; }
+        .btn-reset { background: #f59e0b; color: white; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>🔧 МОНИТОР ОПТОПАР ESP32</h1>
+            <p>HIGH = оптопара открыта | LOW = оптопара закрыта</p>
+        </header>
+        
+        <div class="channels" id="channels">
+            <!-- Каналы будут здесь -->
+        </div>
+        
+        <div class="system">
+            <h2>📊 СИСТЕМНАЯ СТАТИСТИКА</h2>
+            <div class="stats">
+                <div class="stat">
+                    <div class="stat-label">Время работы</div>
+                    <div class="stat-value" id="uptime">00:00:00</div>
+                </div>
+                <div class="stat">
+                    <div class="stat-label">Всего импульсов</div>
+                    <div class="stat-value" id="total-pulses">0</div>
+                </div>
+                <div class="stat">
+                    <div class="stat-label">Активных каналов</div>
+                    <div class="stat-value" id="active-channels">4/4</div>
+                </div>
+                <div class="stat">
+                    <div class="stat-label">Обновление</div>
+                    <div class="stat-value">1 сек</div>
+                </div>
+            </div>
+            
+            <div class="controls">
+                <button class="btn btn-on" onclick="sendCommand('all', '1')">✅ Включить все</button>
+                <button class="btn btn-off" onclick="sendCommand('all', '0')">❌ Выключить все</button>
+                <button class="btn btn-reset" onclick="sendCommand('reset', '1')">🔄 Сбросить статистику</button>
+            </div>
+        </div>
+        
+        <div style="text-align: center; margin-top: 30px; color: #64748b; font-size: 0.9rem;">
+            <p>ESP32 Opto Monitor v1.0 | IP: <span id="ip">192.168.4.1</span></p>
+        </div>
+    </div>
+
+    <script>
+        // Обновление данных
+        function updateData() {
+            fetch('/data')
+                .then(response => response.text())
+                .then(text => {
+                    try {
+                        const data = JSON.parse(text);
+                        updateChannels(data.channels);
+                        updateSystem(data.system);
+                    } catch(e) {
+                        console.log('Ошибка парсинга JSON');
+                    }
+                })
+                .catch(error => console.log('Ошибка запроса:', error));
+        }
+
+        // Обновление каналов
+        function updateChannels(channels) {
+            let html = '';
+            for (let i = 0; i < 4; i++) {
+                const ch = channels[i];
+                const status = ch.enabled ? (ch.isOpen ? 'ОТКРЫТА' : 'ЗАКРЫТА') : 'ОТКЛЮЧЕНА';
+                const statusClass = ch.enabled ? (ch.isOpen ? 'status-open' : 'status-closed') : 'status-disabled';
+                
+                html += `
+                    <div class="channel">
+                        <div class="channel-header">
+                            <h2 class="channel-title">🔌 Оптопара ${i+1}</h2>
+                            <label class="toggle-switch">
+                                <input type="checkbox" ${ch.enabled ? 'checked' : ''} 
+                                       onchange="sendCommand('${i}', this.checked ? '1' : '0')">
+                                <span class="toggle-slider"></span>
+                            </label>
+                        </div>
+                        <div class="status ${statusClass}">${status}</div>
+                        <p>GPIO${14+i} (3.3V)</p>
+                        <div class="stats">
+                            <div class="stat">
+                                <div class="stat-label">Импульсов</div>
+                                <div class="stat-value">${ch.enabled ? ch.pulseCount : '---'}</div>
+                            </div>
+                            <div class="stat">
+                                <div class="stat-label">Частота</div>
+                                <div class="stat-value">${ch.enabled ? ch.frequency + ' Гц' : '---'}</div>
+                            </div>
+                            <div class="stat">
+                                <div class="stat-label">Связанность</div>
+                                <div class="stat-value">${ch.enabled ? ch.dutyCycle + '%' : '---'}</div>
+                            </div>
+                            <div class="stat">
+                                <div class="stat-label">Ширина им.</div>
+                                <div class="stat-value">${ch.enabled ? ch.pulseWidth + ' мкс' : '---'}</div>
+                            </div>
+                        </div>
+                    </div>
+                `;
+            }
+            document.getElementById('channels').innerHTML = html;
+        }
+
+        // Обновление системной статистики
+        function updateSystem(system) {
+            document.getElementById('uptime').textContent = system.uptime;
+            document.getElementById('total-pulses').textContent = system.totalPulses;
+            document.getElementById('active-channels').textContent = system.activeChannels + '/4';
+        }
+
+        // Отправка команды
+        function sendCommand(channel, state) {
+            fetch('/cmd?ch=' + channel + '&state=' + state, { method: 'POST' })
+                .then(response => {
+                    if (response.ok) {
+                        // Обновляем данные через 0.5 сек
+                        setTimeout(updateData, 500);
+                    }
+                })
+                .catch(error => console.log('Ошибка команды:', error));
+        }
+
+        // Инициализация
+        document.addEventListener('DOMContentLoaded', function() {
+            updateData();
+            setInterval(updateData, 1000);
+            document.getElementById('ip').textContent = window.location.hostname;
+        });
+    </script>
+</body>
+</html>
+)rawliteral";
+
+// ================= ВЕБ-СЕРВЕР =================
+String getUptime() {
+  unsigned long seconds = millis() / 1000;
+  unsigned long minutes = seconds / 60;
+  unsigned long hours = minutes / 60;
+  seconds %= 60;
+  minutes %= 60;
+  char buffer[20];
+  sprintf(buffer, "%02lu:%02lu:%02lu", hours, minutes, seconds);
+  return String(buffer);
+}
+
+String getDataJSON() {
+  String json = "{";
+  json += "\"channels\":[";
+  
+  for (int i = 0; i < 4; i++) {
+    if (i > 0) json += ",";
+    json += "{";
+    json += "\"enabled\":" + String(channels[i].enabled ? "true" : "false") + ",";
+    json += "\"isOpen\":" + String(channels[i].isOpen ? "true" : "false") + ",";
+    json += "\"pulseCount\":" + String(channels[i].pulseCount) + ",";
+    
+    float freq = 0.0;
+    if (channels[i].pulseWidth > 0 && channels[i].pulseWidth < 1000000) {
+      freq = 1000000.0 / channels[i].pulseWidth;
+    }
+    
+    json += "\"frequency\":" + String(freq, 1) + ",";
+    json += "\"dutyCycle\":" + String(channels[i].enabled ? "50.0" : "0.0") + ",";
+    json += "\"pulseWidth\":" + String(channels[i].pulseWidth);
+    json += "}";
+  }
+  
+  json += "],\"system\":{";
+  
+  uint32_t totalPulses = 0;
+  uint8_t activeChannels = 0;
+  for (int i = 0; i < 4; i++) {
+    if (channels[i].enabled) {
+      totalPulses += channels[i].pulseCount;
+      activeChannels++;
+    }
+  }
+  
+  json += "\"uptime\":\"" + getUptime() + "\",";
+  json += "\"totalPulses\":" + String(totalPulses) + ",";
+  json += "\"activeChannels\":" + String(activeChannels);
+  json += "}}";
+  
+  return json;
+}
+
+void handleRoot() {
+  server.send(200, "text/html", index_html);
+}
+
+void handleData() {
+  server.send(200, "application/json", getDataJSON());
+}
+
+// ПРОСТОЙ обработчик команд без ошибок
+void handleCommand() {
+  if (server.hasArg("ch") && server.hasArg("state")) {
+    String ch = server.arg("ch");
+    String state = server.arg("state");
+    
+    if (ch == "all") {
+      // Включить/выключить все каналы
+      bool enabled = (state == "1");
+      for (int i = 0; i < 4; i++) {
+        setChannelEnabled(i, enabled);
+      }
+    } else if (ch == "reset") {
+      // Сброс статистики
+      for (int i = 0; i < 4; i++) {
+        channels[i].pulseCount = 0;
+        channels[i].lastPulseTime = 0;
+        channels[i].pulseWidth = 0;
+      }
+      startTime = millis();
+    } else {
+      // Управление конкретным каналом
+      int channel = ch.toInt();
+      if (channel >= 0 && channel < 4) {
+        bool enabled = (state == "1");
+        setChannelEnabled(channel, enabled);
+      }
+    }
+    
+    server.send(200, "text/plain", "OK");
+    return;
+  }
+  server.send(400, "text/plain", "ERROR");
+}
+
+void setupWebServer() {
+  server.on("/", handleRoot);
+  server.on("/data", handleData);
+  server.on("/cmd", HTTP_POST, handleCommand);
+  server.begin();
+}
+
+// ================= ОСНОВНЫЕ ФУНКЦИИ =================
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  
+  Serial.println("\n\n=== ESP32 Оптопарный монитор ===\n");
+  
+  // ОТКЛЮЧАЕМ ВСЕ ПРЕРЫВАНИЯ сначала
+  for (int i = 0; i < 4; i++) {
+    detachInterrupt(digitalPinToInterrupt(channels[i].gpio));
+  }
+  
+  startTime = millis();
+  loadSettings();
+  setupPins();
+  
+  // Запуск точки доступа
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(ap_ssid, ap_password);
+  
+  Serial.println("✅ Точка доступа запущена!");
+  Serial.print("📶 SSID: ");
+  Serial.println(ap_ssid);
+  Serial.print("🔑 Пароль: ");
+  Serial.println(ap_password);
+  Serial.print("🌐 IP адрес: ");
+  Serial.println(WiFi.softAPIP());
+  
+  setupWebServer();
+  Serial.println("🚀 Веб-сервер запущен!");
+  Serial.println("📱 Откройте: http://" + WiFi.softAPIP().toString());
+  
+  // ИНИЦИАЛИЗИРУЕМ пины как INPUT_PULLDOWN для защиты от помех
+  pinMode(14, INPUT_PULLDOWN);
+  pinMode(15, INPUT_PULLDOWN);
+  pinMode(16, INPUT_PULLDOWN);
+  pinMode(17, INPUT_PULLDOWN);
+  
+  Serial.println("\n📊 Система готова к работе!");
+}
+
+void loop() {
+  server.handleClient();
+  delay(10);
+}

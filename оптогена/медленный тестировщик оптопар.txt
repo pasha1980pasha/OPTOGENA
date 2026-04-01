@@ -1,0 +1,588 @@
+#include <WiFi.h>
+#include <WebServer.h>
+
+// ========== НАСТРОЙКИ ==========
+const char* ssid = "ESP32_Optocoupler";
+const char* password = "12345678";
+
+// Пины для оптопар (можно изменить под вашу схему)
+#define OPTO_1_PIN 14   // GPIO14
+#define OPTO_2_PIN 15   // GPIO15  
+#define OPTO_3_PIN 16   // GPIO16
+#define OPTO_4_PIN 17   // GPIO17
+
+// Для тестирования без реальных оптопар можно использовать кнопки
+// Подключите кнопки между пинами и GND
+
+WebServer server(80);
+
+// ========== СТРУКТУРА ОПТОПАРЫ ==========
+struct Optocoupler {
+  String name;
+  int pin;
+  bool state;
+  bool prevState;
+  String statusText;
+  String statusClass;
+  unsigned long changeTime;
+  int activeCount;
+  int totalChanges;
+};
+
+Optocoupler optos[4] = {
+  {"Оптопара 1", OPTO_1_PIN, false, false, "ОТКЛЮЧЕНО", "off", 0, 0, 0},
+  {"Оптопара 2", OPTO_2_PIN, false, false, "ОТКЛЮЧЕНО", "off", 0, 0, 0},
+  {"Оптопара 3", OPTO_3_PIN, false, false, "ОТКЛЮЧЕНО", "off", 0, 0, 0},
+  {"Оптопара 4", OPTO_4_PIN, false, false, "ОТКЛЮЧЕНО", "off", 0, 0, 0}
+};
+
+// Системные переменные
+unsigned long systemStartTime = 0;
+int totalConnections = 0;
+String lastUpdateTime = "";
+
+// ========== ФУНКЦИИ ==========
+void updateOptocouplers() {
+  for (int i = 0; i < 4; i++) {
+    // Инвертируем чтение, так как кнопка нажимается на GND
+    bool newState = digitalRead(optos[i].pin) == LOW; 
+    
+    if (newState != optos[i].prevState) {
+      delay(50); // Дребезг
+      bool confirmedState = digitalRead(optos[i].pin) == LOW;
+      
+      if (confirmedState != optos[i].state) {
+        optos[i].prevState = optos[i].state;
+        optos[i].state = confirmedState;
+        optos[i].changeTime = millis();
+        optos[i].totalChanges++;
+        
+        if (confirmedState) {
+          optos[i].statusText = "АКТИВНА";
+          optos[i].statusClass = "on";
+          optos[i].activeCount++;
+          Serial.print("🟢 ");
+        } else {
+          optos[i].statusText = "ОТКЛЮЧЕНО";
+          optos[i].statusClass = "off";
+          Serial.print("⚪ ");
+        }
+        
+        Serial.print(optos[i].name);
+        Serial.print(" -> ");
+        Serial.println(optos[i].statusText);
+      }
+    }
+    optos[i].prevState = newState;
+  }
+}
+
+String getUptime() {
+  unsigned long seconds = millis() / 1000;
+  unsigned long minutes = seconds / 60;
+  unsigned long hours = minutes / 60;
+  unsigned long days = hours / 24;
+  
+  seconds %= 60;
+  minutes %= 60;
+  hours %= 24;
+  
+  if (days > 0) {
+    return String(days) + "д " + String(hours) + "ч " + String(minutes) + "м";
+  } else if (hours > 0) {
+    return String(hours) + ":" + String(minutes) + ":" + String(seconds);
+  } else {
+    return String(minutes) + ":" + String(seconds);
+  }
+}
+
+String getCurrentTime() {
+  unsigned long sec = millis() / 1000;
+  unsigned long min = sec / 60;
+  unsigned long hour = min / 60;
+  
+  sec %= 60;
+  min %= 60;
+  hour %= 24;
+  
+  char buffer[20];
+  snprintf(buffer, sizeof(buffer), "%02lu:%02lu:%02lu", hour, min, sec);
+  return String(buffer);
+}
+
+// ========== ВЕБ-СТРАНИЦА ==========
+void handleRoot() {
+  updateOptocouplers();
+  lastUpdateTime = getCurrentTime();
+  totalConnections++;
+  
+  String html = R"rawliteral(
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="refresh" content="1">
+    <title>Визуализатор оптопар ESP32-S3</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        
+        body {
+            background: linear-gradient(135deg, #0f2027, #203a43, #2c5364);
+            min-height: 100vh;
+            padding: 20px;
+            color: #fff;
+        }
+        
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+        }
+        
+        header {
+            text-align: center;
+            margin-bottom: 40px;
+            padding: 20px;
+            background: rgba(255, 255, 255, 0.1);
+            border-radius: 20px;
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+        }
+        
+        h1 {
+            font-size: 2.5em;
+            margin-bottom: 10px;
+            background: linear-gradient(90deg, #00dbde, #fc00ff);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+        
+        .dashboard {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+            gap: 25px;
+            margin-bottom: 40px;
+        }
+        
+        .opto-card {
+            background: rgba(255, 255, 255, 0.08);
+            border-radius: 20px;
+            padding: 25px;
+            transition: all 0.3s ease;
+            border: 2px solid transparent;
+            position: relative;
+            overflow: hidden;
+        }
+        
+        .opto-card:hover {
+            transform: translateY(-10px);
+            background: rgba(255, 255, 255, 0.15);
+        }
+        
+        .opto-card.on {
+            border-color: #00ff88;
+            box-shadow: 0 0 25px rgba(0, 255, 136, 0.3);
+        }
+        
+        .opto-card.off {
+            border-color: #ff5555;
+            box-shadow: 0 0 25px rgba(255, 85, 85, 0.3);
+        }
+        
+        .card-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 20px;
+        }
+        
+        .opto-name {
+            font-size: 1.4em;
+            font-weight: 600;
+        }
+        
+        .opto-pin {
+            background: rgba(255, 255, 255, 0.1);
+            padding: 5px 15px;
+            border-radius: 20px;
+            font-family: 'Courier New', monospace;
+            font-size: 0.9em;
+        }
+        
+        .status-indicator {
+            text-align: center;
+            margin: 20px 0;
+        }
+        
+        .status-circle {
+            width: 120px;
+            height: 120px;
+            border-radius: 50%;
+            margin: 0 auto;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 1.8em;
+            font-weight: bold;
+            position: relative;
+        }
+        
+        .status-circle.on {
+            background: radial-gradient(circle at 30% 30%, #00ff88, #00aa55);
+            animation: pulse 2s infinite;
+        }
+        
+        .status-circle.off {
+            background: radial-gradient(circle at 30% 30%, #ff5555, #aa0000);
+        }
+        
+        .status-text {
+            font-size: 1.8em;
+            font-weight: bold;
+            text-align: center;
+            margin: 15px 0;
+        }
+        
+        .on .status-text { color: #00ff88; }
+        .off .status-text { color: #ff5555; }
+        
+        .info-grid {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 10px;
+            margin-top: 20px;
+            font-size: 0.9em;
+        }
+        
+        .info-item {
+            background: rgba(255, 255, 255, 0.05);
+            padding: 10px;
+            border-radius: 10px;
+            text-align: center;
+        }
+        
+        .info-label {
+            color: #aaa;
+            font-size: 0.8em;
+            margin-bottom: 5px;
+        }
+        
+        .info-value {
+            font-weight: bold;
+        }
+        
+        .stats-panel {
+            background: rgba(255, 255, 255, 0.08);
+            border-radius: 20px;
+            padding: 30px;
+            margin-top: 40px;
+            border: 1px solid rgba(255, 255, 255, 0.2);
+        }
+        
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 20px;
+            margin-top: 20px;
+        }
+        
+        .stat-card {
+            background: rgba(255, 255, 255, 0.05);
+            padding: 20px;
+            border-radius: 15px;
+            text-align: center;
+        }
+        
+        .stat-value {
+            font-size: 2.5em;
+            font-weight: bold;
+            margin: 10px 0;
+            color: #00dbde;
+        }
+        
+        .stat-label {
+            color: #aaa;
+            font-size: 0.9em;
+        }
+        
+        .led {
+            display: inline-block;
+            width: 15px;
+            height: 15px;
+            border-radius: 50%;
+            margin-right: 10px;
+        }
+        
+        .led.on { background: #00ff88; box-shadow: 0 0 10px #00ff88; }
+        .led.off { background: #ff5555; box-shadow: 0 0 10px #ff5555; }
+        
+        @keyframes pulse {
+            0% { transform: scale(1); box-shadow: 0 0 0 0 rgba(0, 255, 136, 0.7); }
+            70% { transform: scale(1.05); box-shadow: 0 0 0 15px rgba(0, 255, 136, 0); }
+            100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(0, 255, 136, 0); }
+        }
+        
+        .connection-info {
+            background: rgba(255, 255, 255, 0.1);
+            padding: 20px;
+            border-radius: 15px;
+            margin-top: 30px;
+            text-align: center;
+        }
+        
+        footer {
+            text-align: center;
+            margin-top: 40px;
+            padding-top: 20px;
+            border-top: 1px solid rgba(255, 255, 255, 0.1);
+            color: #aaa;
+            font-size: 0.9em;
+        }
+        
+        @media (max-width: 768px) {
+            .dashboard {
+                grid-template-columns: 1fr;
+            }
+            
+            h1 {
+                font-size: 2em;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>🔌 ВИЗУАЛИЗАЦИЯ ОПТОПАР ESP32-S3</h1>
+            <p style="color: #aaa;">Режим реального времени | Обновление: 1 сек | Система онлайн</p>
+        </header>
+        
+        <div class="dashboard">
+)rawliteral";
+
+  // Генерация карточек оптопар
+  for (int i = 0; i < 4; i++) {
+    String stateClass = optos[i].state ? "on" : "off";
+    String ledClass = optos[i].state ? "on" : "off";
+    String stateText = optos[i].state ? "АКТИВНА" : "ОТКЛЮЧЕНО";
+    String stateCircleText = optos[i].state ? "ON" : "OFF";
+    
+    // Время с последнего изменения
+    unsigned long timeSinceChange = (millis() - optos[i].changeTime) / 1000;
+    String timeStr = "";
+    if (timeSinceChange < 60) {
+      timeStr = String(timeSinceChange) + " сек";
+    } else if (timeSinceChange < 3600) {
+      timeStr = String(timeSinceChange / 60) + " мин";
+    } else {
+      timeStr = String(timeSinceChange / 3600) + " час";
+    }
+    
+    html += "<div class='opto-card " + stateClass + "'>";
+    html += "<div class='card-header'>";
+    html += "<div class='opto-name'><span class='led " + ledClass + "'></span>" + optos[i].name + "</div>";
+    html += "<div class='opto-pin'>GPIO" + String(optos[i].pin) + "</div>";
+    html += "</div>";
+    
+    html += "<div class='status-indicator'>";
+    html += "<div class='status-circle " + stateClass + "'>" + stateCircleText + "</div>";
+    html += "<div class='status-text'>" + stateText + "</div>";
+    html += "</div>";
+    
+    html += "<div class='info-grid'>";
+    html += "<div class='info-item'>";
+    html += "<div class='info-label'>Активаций</div>";
+    html += "<div class='info-value'>" + String(optos[i].activeCount) + "</div>";
+    html += "</div>";
+    
+    html += "<div class='info-item'>";
+    html += "<div class='info-label'>Изменений</div>";
+    html += "<div class='info-value'>" + String(optos[i].totalChanges) + "</div>";
+    html += "</div>";
+    
+    html += "<div class='info-item'>";
+    html += "<div class='info-label'>Последнее</div>";
+    html += "<div class='info-value'>" + timeStr + " назад</div>";
+    html += "</div>";
+    
+    html += "<div class='info-item'>";
+    html += "<div class='info-label'>Состояние</div>";
+    html += "<div class='info-value " + stateClass + "'>" + (optos[i].state ? "🟢" : "⚪") + "</div>";
+    html += "</div>";
+    html += "</div>";
+    
+    html += "</div>";
+  }
+
+  // Статистика
+  int activeCount = 0;
+  int totalChanges = 0;
+  for (int i = 0; i < 4; i++) {
+    if (optos[i].state) activeCount++;
+    totalChanges += optos[i].totalChanges;
+  }
+
+  html += R"rawliteral(
+        </div>
+        
+        <div class="stats-panel">
+            <h2 style="margin-bottom: 20px;">📊 СТАТИСТИКА СИСТЕМЫ</h2>
+            <div class="stats-grid">
+                <div class="stat-card">
+                    <div class="stat-label">Активные оптопары</div>
+                    <div class="stat-value">)rawliteral";
+  html += String(activeCount) + "/4";
+  html += R"rawliteral(</div>
+                    <div class="progress-bar">
+                        <div style="width: )rawliteral";
+  html += String(activeCount * 25) + "%; height: 5px; background: #00ff88; border-radius: 3px; margin-top: 10px;";
+  html += R"rawliteral("></div>
+                    </div>
+                </div>
+                
+                <div class="stat-card">
+                    <div class="stat-label">Время работы</div>
+                    <div class="stat-value">)rawliteral";
+  html += getUptime();
+  html += R"rawliteral(</div>
+                </div>
+                
+                <div class="stat-card">
+                    <div class="stat-label">Всего изменений</div>
+                    <div class="stat-value">)rawliteral";
+  html += String(totalChanges);
+  html += R"rawliteral(</div>
+                </div>
+                
+                <div class="stat-card">
+                    <div class="stat-label">Подключения</div>
+                    <div class="stat-value">)rawliteral";
+  html += String(totalConnections);
+  html += R"rawliteral(</div>
+                </div>
+            </div>
+        </div>
+        
+        <div class="connection-info">
+            <h3>📡 ПОДКЛЮЧЕНИЕ</h3>
+            <p>Wi-Fi сеть: <strong>ESP32_Optocoupler</strong></p>
+            <p>Пароль: <strong>12345678</strong></p>
+            <p>IP адрес: <strong>10.0.0.1</strong></p>
+            <p>Последнее обновление: <strong>)rawliteral";
+  html += lastUpdateTime;
+  html += R"rawliteral(</strong></p>
+        </div>
+        
+        <footer>
+            <p>ESP32-S3 Оптопарный монитор v1.0 | © 2024</p>
+            <p style="margin-top: 10px; font-size: 0.8em; color: #888;">
+                Подключение: Кнопка → GPIO → GND (при нажатии = активна)
+            </p>
+        </footer>
+    </div>
+    
+    <script>
+        // Анимация при изменении состояния
+        document.addEventListener('DOMContentLoaded', function() {
+            const cards = document.querySelectorAll('.opto-card');
+            cards.forEach(card => {
+                if (card.classList.contains('on')) {
+                    card.style.animation = 'pulse 2s infinite';
+                }
+            });
+            
+            // Обновление времени каждую секунду
+            function updateTime() {
+                const now = new Date();
+                document.querySelector('footer').innerHTML = 
+                    `ESP32-S3 Оптопарный монитор v1.0 | © 2024 | Локальное время: ${now.toLocaleTimeString()}`;
+            }
+            setInterval(updateTime, 1000);
+        });
+    </script>
+</body>
+</html>
+)rawliteral";
+
+  server.send(200, "text/html; charset=utf-8", html);
+}
+
+// ========== SETUP & LOOP ==========
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  
+  Serial.println("\n\n");
+  Serial.println("╔══════════════════════════════════════════════════╗");
+  Serial.println("║        ESP32-S3 ОПТОПАРНЫЙ МОНИТОР v1.0         ║");
+  Serial.println("╚══════════════════════════════════════════════════╝");
+  Serial.println();
+  
+  // Настройка пинов с внутренней подтяжкой к VCC
+  for (int i = 0; i < 4; i++) {
+    pinMode(optos[i].pin, INPUT_PULLUP);
+    Serial.print("Настроен пин ");
+    Serial.print(optos[i].name);
+    Serial.print(" -> GPIO");
+    Serial.println(optos[i].pin);
+  }
+  
+  // Запуск Wi-Fi
+  Serial.println("\n🚀 Запуск точки доступа Wi-Fi...");
+  WiFi.softAP(ssid, password);
+  
+  IPAddress localIP(10, 0, 0, 1);
+  IPAddress gateway(10, 0, 0, 1);
+  IPAddress subnet(255, 255, 255, 0);
+  WiFi.softAPConfig(localIP, gateway, subnet);
+  
+  Serial.println("✅ Wi-Fi точка доступа запущена");
+  Serial.print("   SSID: ");
+  Serial.println(ssid);
+  Serial.print("   IP адрес: ");
+  Serial.println(WiFi.softAPIP());
+  
+  // Настройка веб-сервера
+  server.on("/", handleRoot);
+  server.begin();
+  
+  Serial.println("🌐 Веб-сервер запущен");
+  Serial.println("   Откройте в браузере: http://10.0.0.1");
+  Serial.println("\n==================================================");
+  Serial.println("📱 Подключитесь с телефона к Wi-Fi сети ESP32_Optocoupler");
+  Serial.println("🔌 Нажимайте кнопки на пинах 14-17 для тестирования");
+  Serial.println("==================================================");
+  
+  systemStartTime = millis();
+}
+
+void loop() {
+  server.handleClient();
+  
+  // Периодический вывод статуса в Serial
+  static unsigned long lastSerialPrint = 0;
+  if (millis() - lastSerialPrint > 2000) {
+    Serial.print("[");
+    Serial.print(getCurrentTime());
+    Serial.print("] Статус: ");
+    
+    for (int i = 0; i < 4; i++) {
+      Serial.print(optos[i].state ? "1" : "0");
+      Serial.print(" ");
+    }
+    
+    Serial.print("| Время: ");
+    Serial.print(getUptime());
+    Serial.print(" | Подключений: ");
+    Serial.println(totalConnections);
+    
+    lastSerialPrint = millis();
+  }
+  
+  delay(10);
+}
